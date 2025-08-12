@@ -1,6 +1,7 @@
 import os
 import logging
 import io
+import asyncio
 from telegram import Update, InlineKeyboardMarkup, InlineKeyboardButton
 from telegram.ext import (
     ApplicationBuilder,
@@ -23,7 +24,7 @@ TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
 GOOGLE_API_KEY = os.getenv("GOOGLE_API_KEY")
 SERPAPI_API_KEY = os.getenv("SERPAPI_API_KEY")
 
-# --- Configure logging to output to both console and a file --- # <--- MODIFIED SECTION
+# --- Configure logging ---
 logging.basicConfig(
     format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
     level=logging.INFO,
@@ -34,11 +35,11 @@ logging.basicConfig(
 )
 logger = logging.getLogger(__name__)
 
-# --- Check for all necessary API keys ---
+# --- Check API keys ---
 if not all([TELEGRAM_BOT_TOKEN, GOOGLE_API_KEY, SERPAPI_API_KEY]):
     raise ValueError("One or more API keys (TELEGRAM, GOOGLE, SERPAPI) were not found in the .env file.")
 
-# --- Configure Gemini library ---
+# --- Configure Gemini ---
 genai.configure(api_key=GOOGLE_API_KEY)
 
 # --- System Prompt ---
@@ -53,10 +54,17 @@ ACADEMIC_SYSTEM_INSTRUCTION = (
 SELECTING_ACTION, AWAITING_SEARCH_TOPIC, AWAITING_SUMMARY_TEXT, AWAITING_REWRITE_TEXT, AWAITING_FILE = range(5)
 
 
-# --- Core Bot Functions ---
+# --- Helper: get correct message target ---
+def get_message_target(update: Update):
+    if update.message:
+        return update.message
+    elif update.callback_query:
+        return update.callback_query.message
+    return None
 
+
+# --- Start Command ---
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
-    """Starts the conversation and displays the main menu."""
     keyboard = [
         [InlineKeyboardButton("🔍 Live Search for Sources", callback_data="live_search_sources")],
         [InlineKeyboardButton("📄 Summarize File (PDF/TXT)", callback_data="summarize_file")],
@@ -73,16 +81,15 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
         "Please choose one of the options below:"
     )
 
-    if update.message:
-        await update.message.reply_text(message_text, reply_markup=reply_markup)
-    else:
-        await update.callback_query.edit_message_text(text=message_text, reply_markup=reply_markup)
+    target = get_message_target(update)
+    if target:
+        await target.reply_text(message_text, reply_markup=reply_markup)
 
     return SELECTING_ACTION
 
 
+# --- Button Handler ---
 async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
-    """Handles clicks on inline keyboard buttons."""
     query = update.callback_query
     await query.answer()
     action = query.data
@@ -104,8 +111,8 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     return SELECTING_ACTION
 
 
+# --- File Handler ---
 async def handle_file(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
-    """Processes an uploaded PDF/TXT file."""
     document = update.message.document
     if not document or not document.file_name.lower().endswith(('.pdf', '.txt')):
         await update.message.reply_text("Unsupported file format. Please send a PDF or TXT file.")
@@ -123,7 +130,7 @@ async def handle_file(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int
             for page in reader.pages:
                 text = page.extract_text() or ""
                 extracted_text += text + "\n"
-        else: # .txt
+        else:  # .txt
             extracted_text = file_stream.read().decode('utf-8', errors='ignore')
 
         if not extracted_text.strip():
@@ -142,8 +149,8 @@ async def handle_file(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int
     return ConversationHandler.END
 
 
+# --- Live Search Handler ---
 async def handle_live_search(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
-    """Performs a live search with SerpApi and sends results to Gemini."""
     user_topic = update.message.text
     await update.message.reply_text(f"⏳ Searching Google Scholar for: \"{user_topic}\"...")
     try:
@@ -154,8 +161,12 @@ async def handle_live_search(update: Update, context: ContextTypes.DEFAULT_TYPE)
         }
         search = GoogleSearch(params)
         results = search.get_dict()
-        organic_results = results.get("organic_results", [])
 
+        if "error" in results:
+            await update.message.reply_text(f"Search API error: {results['error']}")
+            return ConversationHandler.END
+
+        organic_results = results.get("organic_results", [])
         if not organic_results:
             await update.message.reply_text("No results found. Please try another topic.")
             return ConversationHandler.END
@@ -185,8 +196,8 @@ async def handle_live_search(update: Update, context: ContextTypes.DEFAULT_TYPE)
     return ConversationHandler.END
 
 
+# --- Simple Prompt Handler ---
 async def handle_simple_prompt(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
-    """Handles simple text inputs in specified states."""
     user_text = update.message.text
     base_prompt = context.user_data.pop('action_prompt', user_text)
 
@@ -202,48 +213,61 @@ async def handle_simple_prompt(update: Update, context: ContextTypes.DEFAULT_TYP
     return ConversationHandler.END
 
 
+# --- Gemini Request ---
 async def send_to_gemini(update: Update, context: ContextTypes.DEFAULT_TYPE, prompt: str):
-    """Sends a request to Gemini with the system instruction."""
     chat_history = context.user_data.get('chat_history', [])
+    target = get_message_target(update)
+
     try:
         model = genai.GenerativeModel(
             "gemini-1.5-flash",
             system_instruction=ACADEMIC_SYSTEM_INSTRUCTION
         )
         chat_session = model.start_chat(history=chat_history)
-        response = chat_session.send_message(prompt)
-        answer = response.text.strip()
 
+        # Run Gemini request in thread (non-blocking)
+        response = await asyncio.to_thread(chat_session.send_message, prompt)
+
+        # Safe extraction of text
+        answer = getattr(response, "text", None)
+        if not answer and hasattr(response, "candidates") and response.candidates:
+            answer = response.candidates[0].content.parts[0].text
+        if not answer:
+            answer = "[Error] No text returned from Gemini."
+
+        # Update chat history
         chat_history.append({'role': 'user', 'parts': [prompt]})
         chat_history.append({'role': 'model', 'parts': [answer]})
         context.user_data['chat_history'] = chat_history
 
+        # Send answer in chunks
         limit = 4096
         for i in range(0, len(answer), limit):
-            await update.message.reply_text(answer[i:i + limit])
+            if target:
+                await target.reply_text(answer[i:i + limit])
 
     except Exception as e:
         logger.error(f"Error in send_to_gemini: {e}")
-        await update.message.reply_text(f"[Error] A problem occurred while communicating with the AI: {e}")
+        if target:
+            await target.reply_text(f"[Error] A problem occurred while communicating with the AI: {e}")
 
 
+# --- Clear History ---
 async def clear_history(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Clears the conversation history."""
     context.user_data.clear()
     await update.message.reply_text("✅ Conversation history has been cleared.")
 
 
+# --- Cancel ---
 async def cancel(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
-    """Cancels the current operation."""
-    if update.callback_query:
-        await update.callback_query.edit_message_text("Operation canceled.")
-    else:
-        await update.message.reply_text("Operation canceled.")
+    target = get_message_target(update)
+    if target:
+        await target.reply_text("Operation canceled.")
     return ConversationHandler.END
 
 
+# --- Main ---
 def main() -> None:
-    """Builds and runs the bot."""
     persistence = PicklePersistence(filepath="bot_persistence.pkl")
     app = ApplicationBuilder().token(TELEGRAM_BOT_TOKEN).persistence(persistence).build()
 
