@@ -15,22 +15,22 @@ from telegram.ext import (
 import google.generativeai as genai
 from dotenv import load_dotenv
 from PyPDF2 import PdfReader
-
-# ابزار جستجوی گوگل
-from google_search_tool import GoogleSearch  # ← نام صحیح بدون فاصله
+from serpapi import GoogleSearch  # <--- ۱. ایمپورت صحیح برای جستجوی وب
 
 # --- بارگذاری متغیرهای محیطی از فایل .env ---
 load_dotenv()
 TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
 GOOGLE_API_KEY = os.getenv("GOOGLE_API_KEY")
+SERPAPI_API_KEY = os.getenv("SERPAPI_API_KEY") # <--- ۲. خواندن کلید API جدید برای جستجو
 
 logging.basicConfig(
     format="%(asctime)s - %(name)s - %(levelname)s - %(message)s", level=logging.INFO
 )
 logger = logging.getLogger(__name__)
 
-if not TELEGRAM_BOT_TOKEN or not GOOGLE_API_KEY:
-    raise ValueError("مقادیر TELEGRAM_BOT_TOKEN یا GOOGLE_API_KEY در فایل .env یافت نشد.")
+# بررسی وجود تمام کلیدهای API لازم
+if not all([TELEGRAM_BOT_TOKEN, GOOGLE_API_KEY, SERPAPI_API_KEY]):
+    raise ValueError("یک یا چند کلید API (TELEGRAM, GOOGLE, SERPAPI) در فایل .env یافت نشد.")
 
 # پیکربندی کتابخانه Gemini
 genai.configure(api_key=GOOGLE_API_KEY)
@@ -123,7 +123,7 @@ async def handle_file(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int
             return ConversationHandler.END
 
         await processing_msg.edit_text("✅ فایل پردازش شد. در حال خلاصه‌سازی...")
-        prompt = f"لطفاً متن زیر را خلاصه کرده و نکات کلیدی آن را به شکل چکیده علمی ارائه بده:\n\n---\n{extracted_text[:15000]}\n---"
+        prompt = f"لطفاً متن زیر را خلاصه کرده و نکات کلیدی آن را به شکل چکیده علمی ارائه بده:\n\n---\n{extracted_text[:20000]}\n---"
         await send_to_gemini(update, context, prompt)
 
     except Exception as e:
@@ -134,19 +134,37 @@ async def handle_file(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int
     return ConversationHandler.END
 
 
-# مدیریت جستجوی زنده
+# --- ۳. جایگزینی کامل تابع جستجو با نسخه صحیح ---
 async def handle_live_search(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
     user_topic = update.message.text
-    await update.message.reply_text(f"⏳ در حال جستجو برای: «{user_topic}» ...")
+    await update.message.reply_text(f"⏳ در حال جستجو در گوگل اسکولار برای: «{user_topic}» ...")
     try:
-        search_results = GoogleSearch(queries=[f"{user_topic} scientific review", f"{user_topic} key articles"])
-        if not search_results:
+        params = {
+            "engine": "google_scholar",
+            "q": user_topic,
+            "api_key": SERPAPI_API_KEY
+        }
+        search = GoogleSearch(params)
+        results = search.get_dict()
+        organic_results = results.get("organic_results", [])
+
+        if not organic_results:
             await update.message.reply_text("نتیجه‌ای یافت نشد. موضوع دیگری را امتحان کنید.")
             return ConversationHandler.END
 
+        search_summary = ""
+        for i, result in enumerate(organic_results[:5]): # محدود کردن به ۵ نتیجه اول
+            title = result.get("title", "بدون عنوان")
+            link = result.get("link", "بدون لینک")
+            snippet = result.get("snippet", "بدون خلاصه")
+            search_summary += f"منبع {i+1}:\nعنوان: {title}\nخلاصه: {snippet}\nلینک: {link}\n\n"
+
         prompt = (
-            f"بر اساس نتایج جستجو درباره '{user_topic}', لطفاً ۵ منبع علمی معتبر را معرفی کن "
-            f"و برای هر یک عنوان، خلاصه کوتاه و لینک ارائه بده.\n\n---\n{search_results}\n---"
+            f"بر اساس نتایج جستجوی زنده زیر از گوگل اسکولار درباره '{user_topic}', لطفاً یک جمع‌بندی علمی و دقیق ارائه بده."
+            "مهم‌ترین منابع را تحلیل و معرفی کن.\n\n"
+            "--- نتایج جستجو ---\n"
+            f"{search_summary}\n"
+            "--- پایان نتایج ---"
         )
         await update.message.reply_text("✅ نتایج یافت شد. در حال تحلیل...")
         await send_to_gemini(update, context, prompt)
@@ -185,8 +203,6 @@ async def send_to_gemini(update: Update, context: ContextTypes.DEFAULT_TYPE, pro
             system_instruction=ACADEMIC_SYSTEM_INSTRUCTION
         )
         chat_session = model.start_chat(history=chat_history)
-
-        # ممکن است متد async باشد؛ بسته به نسخه کتابخانه
         response = chat_session.send_message(prompt)
         answer = response.text.strip()
 
@@ -195,11 +211,8 @@ async def send_to_gemini(update: Update, context: ContextTypes.DEFAULT_TYPE, pro
         context.user_data['chat_history'] = chat_history
 
         limit = 4096
-        if len(answer) > limit:
-            for i in range(0, len(answer), limit):
-                await update.message.reply_text(answer[i:i + limit])
-        else:
-            await update.message.reply_text(answer)
+        for i in range(0, len(answer), limit):
+            await update.message.reply_text(answer[i:i + limit])
 
     except Exception as e:
         logger.error(f"Error in send_to_gemini: {e}")
