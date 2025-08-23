@@ -1,373 +1,458 @@
-# -*- coding: utf-8 -*-
-
 import os
-import sys
-import logging
 import io
-import asyncio
-from telegram import Update, InlineKeyboardMarkup, InlineKeyboardButton
-from telegram.ext import (
-    ApplicationBuilder,
-    CommandHandler,
-    MessageHandler,
-    ContextTypes,
-    filters,
-    ConversationHandler,
-    CallbackQueryHandler,
-    PicklePersistence,
-)
+import tempfile
+from telegram import Update
+from telegram.ext import ApplicationBuilder, CommandHandler, MessageHandler, ContextTypes, filters, ConversationHandler
 import google.generativeai as genai
 from dotenv import load_dotenv
-from PyPDF2 import PdfReader
-from serpapi import GoogleSearch
+import sympy as sp
+import numpy as np
+import matplotlib.pyplot as plt
+import matplotlib
+import pdfplumber
+from docx import Document as DocxDocument
 
-# ---------------------------
-# Ensure UTF-8 I/O for Persian text
-# ---------------------------
-# Make stdout/stderr UTF-8 so Persian logs and prints render correctly.
-try:
-    sys.stdout.reconfigure(encoding="utf-8")
-    sys.stderr.reconfigure(encoding="utf-8")
-except Exception:
-    pass
+# Set matplotlib to use non-interactive backend
+matplotlib.use('Agg')
 
-# ---------------------------
-# Environment and configuration
-# ---------------------------
-
+# Load environment variables from .env file
 load_dotenv()
 TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
 GOOGLE_API_KEY = os.getenv("GOOGLE_API_KEY")
-SERPAPI_API_KEY = os.getenv("SERPAPI_API_KEY")
 
-# Configure logging with explicit UTF-8 stream handler
-_root_logger = logging.getLogger()
-_root_logger.handlers.clear()
-_stream_handler = logging.StreamHandler(sys.stdout)
-_stream_handler.setFormatter(logging.Formatter("%(asctime)s - %(name)s - %(levelname)s - %(message)s"))
-_stream_handler.setLevel(logging.INFO)
-_root_logger.addHandler(_stream_handler)
-_root_logger.setLevel(logging.INFO)
-logger = logging.getLogger(__name__)
+# Check if environment variables are loaded
+if not TELEGRAM_BOT_TOKEN:
+    raise ValueError("TELEGRAM_BOT_TOKEN not found. Please set it in your .env file.")
+if not GOOGLE_API_KEY:
+    raise ValueError("GOOGLE_API_KEY not found. Please set it in your .env file.")
 
-if not all([TELEGRAM_BOT_TOKEN, GOOGLE_API_KEY, SERPAPI_API_KEY]):
-    missing = [
-        name
-        for name, val in [
-            ("TELEGRAM_BOT_TOKEN", TELEGRAM_BOT_TOKEN),
-            ("GOOGLE_API_KEY", GOOGLE_API_KEY),
-            ("SERPAPI_API_KEY", SERPAPI_API_KEY),
-        ]
-        if not val
-    ]
-    raise ValueError(
-        f"یک یا چند کلید API یافت نشد: {', '.join(missing)}. لطفاً فایل .env را بررسی کنید."
-    )
-
-# Configure Gemini
+# Configure Gemini API
 genai.configure(api_key=GOOGLE_API_KEY)
 
-ACADEMIC_SYSTEM_INSTRUCTION = (
-    "شما یک دستیار هوش مصنوعی به نام «دانشیار» هستید که فقط برای پاسخ‌گویی به پرسش‌های علمی، پژوهشی و دانشگاهی طراحی شده‌اید. "
-    "وظیفه شما کمک به دانشجویان و پژوهشگران در جستجوی منابع، نگارش مقالات، تحلیل داده‌ها و موضوعات مشابه است. "
-    "از پاسخ دادن به هرگونه سؤال غیرمرتبط (مانند موضوعات عمومی، طنز، سیاسی، شخصی و...) مؤدبانه خودداری کنید. "
-    "اگر کاربر پرسشی غیرمرتبط پرسید، یادآوری کنید که شما دستیار تخصصی دانشگاهی هستید و او را تشویق کنید پرسش علمی مطرح کند."
-)
+# Define states for the ConversationHandler
+CHAT = 0
 
-SELECTING_ACTION, AWAITING_SEARCH_TOPIC, AWAITING_SUMMARY_TEXT, AWAITING_REWRITE_TEXT, AWAITING_FILE = range(5)
+# Academic system prompt for Gemini
+ACADEMIC_SYSTEM_PROMPT = """You are an advanced AI assistant specialized in scientific and academic support for university students and researchers. Your capabilities include:
 
-# ---------------------------
-# Helper utilities
-# ---------------------------
+1. Mathematical problem solving and equation derivation
+2. Scientific concept explanation with proper terminology
+3. Research assistance and methodology guidance
+4. Citation formatting and academic writing support
+5. Data analysis and statistical interpretation
+6. Laboratory procedure guidance
+7. Literature review assistance
 
-MAX_TELEGRAM_MSG = 4096
-MAX_HISTORY_TURNS = 8  # number of user/model pairs to keep
-MODEL_NAME = "gemini-1.5-flash"
+Always provide:
+- Accurate, well-sourced information
+- Step-by-step explanations for complex problems
+- Proper scientific notation and units
+- References to relevant academic sources when possible
+- Clear, educational responses suitable for university level
 
+When dealing with mathematical expressions, use LaTeX notation when appropriate. For scientific calculations, show your work clearly."""
 
-def chunk_text(text: str, limit: int = MAX_TELEGRAM_MSG):
-    for i in range(0, len(text), limit):
-        yield text[i : i + limit]
+# --- Helper Functions ---
 
-
-def truncate_history(history: list, max_turns: int = MAX_HISTORY_TURNS):
-    # history is a flat list of dicts: [user, model, user, model, ...]
-    # keep last 2*max_turns entries
-    if len(history) > 2 * max_turns:
-        return history[-2 * max_turns :]
-    return history
-
-
-def get_model(context: ContextTypes.DEFAULT_TYPE):
-    app_data = context.application.bot_data
-    if "gemini_model" not in app_data:
-        app_data["gemini_model"] = genai.GenerativeModel(
-            MODEL_NAME, system_instruction=ACADEMIC_SYSTEM_INSTRUCTION
-        )
-    return app_data["gemini_model"]
-
-
-# ---------------------------
-# Handlers
-# ---------------------------
-
-async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
-    keyboard = [
-        [InlineKeyboardButton("🔍 جستجوی زنده منابع", callback_data="live_search_sources")],
-        [InlineKeyboardButton("📄 خلاصه‌سازی فایل (PDF/TXT)", callback_data="summarize_file")],
-        [InlineKeyboardButton("📝 ایجاد ساختار تحقیق", callback_data="create_outline")],
-        [InlineKeyboardButton("✍️ بازنویسی پاراگراف", callback_data="rewrite_text")],
-    ]
-    reply_markup = InlineKeyboardMarkup(keyboard)
-
-    if "chat_history" not in context.user_data:
-        context.user_data["chat_history"] = []
-
-    message_text = (
-        "سلام! من «دانشیار»، دستیار تخصصی دانشگاهی شما هستم. 🎓\n"
-        "لطفاً یکی از گزینه‌های زیر را انتخاب کنید:"
-    )
-
-    if update.message:
-        await update.message.reply_text(message_text, reply_markup=reply_markup)
-    else:
-        await update.callback_query.edit_message_text(text=message_text, reply_markup=reply_markup)
-
-    return SELECTING_ACTION
-
-
-async def help_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    txt = (
-        "راهنما:\n"
-        "- /start برای شروع و نمایش منو\n"
-        "- /clear پاک کردن تاریخچه مکالمه\n"
-        "- /help نمایش این راهنما\n\n"
-        "ویژگی‌ها:\n"
-        "• جستجوی زنده منابع از گوگل اسکولار و جمع‌بندی علمی\n"
-        "• خلاصه‌سازی فایل‌های PDF/TXT\n"
-        "• ایجاد ساختار تحقیق\n"
-        "• بازنویسی پاراگراف‌ها به لحن علمی\n"
-    )
-    await update.message.reply_text(txt)
-
-
-async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
-    query = update.callback_query
-    await query.answer()
-    action = query.data
-
-    if action == "live_search_sources":
-        await query.edit_message_text(text="لطفاً موضوع مورد نظر برای جستجو را وارد کنید:")
-        return AWAITING_SEARCH_TOPIC
-    elif action == "summarize_file":
-        await query.edit_message_text(text="لطفاً فایل PDF یا TXT خود را ارسال کنید.")
-        return AWAITING_FILE
-    elif action == "rewrite_text":
-        await query.edit_message_text(text="لطفاً پاراگرافی که باید بازنویسی شود را ارسال کنید:")
-        return AWAITING_REWRITE_TEXT
-    elif action == "create_outline":
-        await query.edit_message_text(text="موضوع تحقیق خود را برای ایجاد ساختار ارسال کنید:")
-        context.user_data["action_prompt"] = (
-            "برای یک مقاله پژوهشی با موضوع زیر، یک ساختار استاندارد و دقیق ایجاد کن. "
-            "بخش‌ها را شامل: چکیده، مقدمه، کارهای مرتبط، روش‌شناسی، آزمایش‌ها/داده‌ها، نتایج، بحث، محدودیت‌ها، کارهای آینده و منابع قرار بده. "
-            "برای هر بخش ۱-۲ جمله توضیح کوتاه اضافه کن."
-        )
-        return AWAITING_REWRITE_TEXT
-
-    return SELECTING_ACTION
-
-
-async def handle_file(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
-    document = update.message.document
-    if not document or not document.file_name.lower().endswith((".pdf", ".txt")):
-        await update.message.reply_text("فرمت فایل پشتیبانی نمی‌شود. فقط PDF یا TXT ارسال کنید.")
-        return AWAITING_FILE
-
-    # Size guard (20 MB)
-    if document.file_size and document.file_size > 20 * 1024 * 1024:
-        await update.message.reply_text("حجم فایل خیلی بزرگ است (بیش از 20MB). لطفاً فایل کوچک‌تری ارسال کنید.")
-        return ConversationHandler.END
-
-    processing_msg = await update.message.reply_text("⏳ در حال پردازش فایل...")
-    try:
-        file = await document.get_file()
-        file_content_bytes = await file.download_as_bytearray()
-        file_stream = io.BytesIO(file_content_bytes)
-
-        async def extract_pdf_text(stream: io.BytesIO) -> str:
-            reader = PdfReader(stream)
-            parts = []
-            for page in reader.pages:
-                text = page.extract_text() or ""
-                parts.append(text)
-            return "\n".join(parts)
-
-        if document.file_name.lower().endswith(".pdf"):
-            extracted_text = await asyncio.to_thread(extract_pdf_text, file_stream)
+def split_message(text, limit=4096):
+    """Splits a long string into a list of strings, each within the specified limit."""
+    chunks = []
+    current_chunk = ""
+    for line in text.splitlines():
+        if len(current_chunk) + len(line) + 1 > limit:
+            if current_chunk:
+                chunks.append(current_chunk.strip())
+            current_chunk = line + "\n"
         else:
-            extracted_text = file_stream.read().decode("utf-8", errors="ignore")
+            current_chunk += line + "\n"
+    if current_chunk:
+        chunks.append(current_chunk.strip())
+    return chunks
 
-        if not extracted_text.strip():
-            await processing_msg.edit_text("متنی در فایل یافت نشد یا فایل قابل خواندن نیست.")
-            return ConversationHandler.END
-
-        await processing_msg.edit_text("✅ فایل پردازش شد. در حال خلاصه‌سازی...")
-        prompt = (
-            "لطفاً متن زیر را خلاصه کرده و خروجی را در قالب زیر ارائه بده:\n"
-            "1) چکیده (۱۵۰ تا ۲۰۰ کلمه)\n"
-            "2) نکات کلیدی به‌صورت بولت‌پوینت\n"
-            "3) محدودیت‌های ذکرشده یا قابل برداشت\n"
-            "4) مسیرهای پژوهشی آتی\n"
-            "زبان پاسخ را مطابق زبان متن نگه‌دار.\n\n---\n"
-            f"{extracted_text[:20000]}\n---"
-        )
-        await send_to_gemini(update, context, prompt)
-
-    except Exception as e:
-        logger.exception("Error handling file")
-        await processing_msg.edit_text("خطایی در پردازش فایل رخ داد. لطفاً دوباره تلاش کنید.")
-
-    await update.message.reply_text("برای شروع دوباره /start را بزنید.")
-    return ConversationHandler.END
-
-
-async def handle_live_search(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
-    user_topic = update.message.text
-    await update.message.reply_text(f"⏳ در حال جستجو در گوگل اسکولار برای: «{user_topic}» ...")
+def solve_equation(equation_str):
+    """Solve mathematical equations using SymPy."""
     try:
-        params = {
-            "engine": "google_scholar",
-            "q": user_topic,
-            "api_key": SERPAPI_API_KEY,
-        }
-        results = await asyncio.to_thread(lambda: GoogleSearch(params).get_dict())
-        organic_results = results.get("organic_results", [])
-
-        if not organic_results:
-            await update.message.reply_text("نتیجه‌ای یافت نشد. موضوع دیگری را امتحان کنید.")
-            return ConversationHandler.END
-
-        search_summary = ""
-        for i, result in enumerate(organic_results[:5]):  # limit to top 5
-            title = result.get("title", "بدون عنوان")
-            link = result.get("link", "بدون لینک")
-            snippet = result.get("snippet", "بدون خلاصه")
-            pub_info = result.get("publication_info", {}).get("summary", "")
-            if pub_info:
-                snippet = f"{snippet} — {pub_info}"
-            search_summary += f"منبع {i+1}:\nعنوان: {title}\nخلاصه: {snippet}\nلینک: {link}\n\n"
-
-        prompt = (
-            f"بر اساس نتایج جستجوی زنده زیر از گوگل اسکولار درباره «{user_topic}»، یک جمع‌بندی علمی و دقیق ارائه بده. "
-            "کارهای کلیدی را از نظر نوآوری، روش‌شناسی، داده/دامنه، و نتایج مقایسه کن. "
-            "شکاف‌ها و مسیرهای پژوهشی آتی را مشخص کن و در پایان فهرست منابع پیشنهادی کوتاه (نویسنده/سال/کلیدواژه) بده.\n\n"
-            "--- نتایج جستجو ---\n"
-            f"{search_summary}\n"
-            "--- پایان نتایج ---"
-        )
-        await update.message.reply_text("✅ نتایج یافت شد. در حال تحلیل...")
-        await send_to_gemini(update, context, prompt)
-
+        # Parse the equation
+        if '=' in equation_str:
+            left, right = equation_str.split('=', 1)
+            equation = sp.Eq(sp.sympify(left.strip()), sp.sympify(right.strip()))
+            solutions = sp.solve(equation)
+        else:
+            # If no equals sign, try to simplify the expression
+            expr = sp.sympify(equation_str)
+            solutions = sp.simplify(expr)
+        
+        return str(solutions)
     except Exception as e:
-        logger.exception("Error in live search")
-        await update.message.reply_text("خطایی در جستجو رخ داد. لطفاً بعداً دوباره امتحان کنید.")
+        return f"Error solving equation: {str(e)}"
 
-    await update.message.reply_text("برای شروع دوباره /start را بزنید.")
-    return ConversationHandler.END
+def create_plot(expression_str, x_range=(-10, 10)):
+    """Create a plot of a mathematical function."""
+    try:
+        x = sp.Symbol('x')
+        expr = sp.sympify(expression_str)
+        
+        # Convert to numpy function for plotting
+        f = sp.lambdify(x, expr, 'numpy')
+        
+        # Create x values
+        x_vals = np.linspace(x_range[0], x_range[1], 1000)
+        y_vals = f(x_vals)
+        
+        # Create plot
+        plt.figure(figsize=(10, 6))
+        plt.plot(x_vals, y_vals, 'b-', linewidth=2)
+        plt.grid(True, alpha=0.3)
+        plt.xlabel('x')
+        plt.ylabel('f(x)')
+        plt.title(f'Plot of f(x) = {expression_str}')
+        
+        # Save to bytes
+        buf = io.BytesIO()
+        plt.savefig(buf, format='png', dpi=150, bbox_inches='tight')
+        buf.seek(0)
+        plt.close()
+        
+        return buf
+    except Exception:
+        return None
 
-
-async def handle_simple_prompt(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
-    user_text = update.message.text
-    base_prompt = context.user_data.pop("action_prompt", user_text)
-
-    if base_prompt != user_text:
-        full_prompt = f"{base_prompt}\n\n{user_text}"
+def format_citation(citation_text, style='apa'):
+    """Format citation in different academic styles."""
+    # Basic citation formatting - in a real implementation, you'd use a proper citation library
+    if style.lower() == 'apa':
+        return f"APA Format: {citation_text}"
+    elif style.lower() == 'mla':
+        return f"MLA Format: {citation_text}"
+    elif style.lower() == 'chicago':
+        return f"Chicago Format: {citation_text}"
     else:
-        full_prompt = user_text
+        return f"Citation: {citation_text}"
 
-    await update.message.reply_text("⏳ در حال پردازش...")
-    await send_to_gemini(update, context, full_prompt)
+def extract_text_from_pdf(file_path):
+    """Extract text from PDF file."""
+    try:
+        with pdfplumber.open(file_path) as pdf:
+            text = ""
+            for page in pdf.pages:
+                text += page.extract_text() or ""
+        return text
+    except Exception as e:
+        return f"Error extracting PDF text: {str(e)}"
 
-    await update.message.reply_text("برای شروع دوباره /start را بزنید.")
-    return ConversationHandler.END
+def extract_text_from_docx(file_path):
+    """Extract text from DOCX file."""
+    try:
+        doc = DocxDocument(file_path)
+        text = ""
+        for paragraph in doc.paragraphs:
+            text += paragraph.text + "\n"
+        return text
+    except Exception as e:
+        return f"Error extracting DOCX text: {str(e)}"
 
+# --- Command Handlers ---
 
-async def send_to_gemini(update: Update, context: ContextTypes.DEFAULT_TYPE, prompt: str):
-    chat_history = context.user_data.get("chat_history", [])
-    chat_history = truncate_history(chat_history)
-    context.user_data["chat_history"] = chat_history
+async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Sends a welcome message and initializes the chat history."""
+    welcome_text = """🎓 **Welcome to the University Scientific Assistant Bot!**
+
+I'm an AI assistant specialized in scientific and academic support. Here's what I can help you with:
+
+**📚 Academic Commands:**
+• `/solve [equation]` - Solve mathematical equations
+• `/plot [function]` - Create function plots
+• `/cite [text] [style]` - Format citations (APA, MLA, Chicago)
+• `/calculate [expression]` - Perform calculations
+• `/help` - Show all available commands
+
+**🔬 Scientific Features:**
+• Mathematical problem solving with step-by-step solutions
+• Scientific concept explanations
+• Research assistance and methodology guidance
+• Document analysis (upload PDFs/DOCX files)
+• Data analysis and statistical help
+• Laboratory procedure guidance
+
+**💬 Chat Features:**
+• Continuous conversation with memory
+• LaTeX notation support for math
+• Scientific literature references
+• Academic writing assistance
+
+Send me your questions or use the commands above. I'm here to help with your academic journey!
+
+To start a fresh conversation: `/start`
+To end our chat: `/cancel`"""
+
+    await update.message.reply_text(welcome_text, parse_mode='Markdown')
+    # Initialize chat history for the new conversation
+    context.user_data['chat_history'] = []
+    return CHAT
+
+async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Show help message with all available commands."""
+    help_text = """🔬 **University Scientific Assistant - Commands**
+
+**Mathematical Operations:**
+• `/solve x^2 + 5x + 6 = 0` - Solve equations
+• `/plot sin(x)` - Plot mathematical functions
+• `/calculate 2^10 + sqrt(144)` - Perform calculations
+
+**Academic Tools:**
+• `/cite Author (Year). Title. Journal.` - Format citations
+• `/cite Author (Year). Title. Journal. APA` - Specify citation style
+
+**Document Analysis:**
+• Send PDF or DOCX files for analysis and summarization
+
+**General Commands:**
+• `/start` - Start new conversation
+• `/cancel` - End conversation
+• `/help` - Show this help message
+
+**Chat Features:**
+Just type your question! I can help with:
+• Scientific concepts and explanations
+• Research methodology
+• Academic writing
+• Literature reviews
+• Laboratory procedures
+• Data analysis
+
+Example questions:
+- "Explain quantum mechanics"
+- "How do I write a hypothesis?"
+- "What's the difference between correlation and causation?"
+- "Help me analyze this dataset"
+"""
+    await update.message.reply_text(help_text, parse_mode='Markdown')
+
+async def solve_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Solve mathematical equations."""
+    if not context.args:
+        await update.message.reply_text("Please provide an equation to solve. Example: `/solve x^2 + 5x + 6 = 0`")
+        return
+    
+    equation = ' '.join(context.args)
+    result = solve_equation(equation)
+    
+    response = f"**Equation:** `{equation}`\n**Solution:** `{result}`"
+    await update.message.reply_text(response, parse_mode='Markdown')
+
+async def plot_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Create a plot of a mathematical function."""
+    if not context.args:
+        await update.message.reply_text("Please provide a function to plot. Example: `/plot sin(x)`")
+        return
+    
+    function = ' '.join(context.args)
+    
+    # Send "generating plot" message
+    status_message = await update.message.reply_text("🔄 Generating plot...")
+    
+    plot_buffer = create_plot(function)
+    
+    if plot_buffer:
+        await update.message.reply_photo(
+            photo=plot_buffer,
+            caption=f"Plot of f(x) = {function}"
+        )
+        await status_message.delete()
+    else:
+        await status_message.edit_text(f"❌ Error creating plot for function: {function}")
+
+async def calculate_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Perform mathematical calculations."""
+    if not context.args:
+        await update.message.reply_text("Please provide an expression to calculate. Example: `/calculate 2^10 + sqrt(144)`")
+        return
+    
+    expression = ' '.join(context.args)
+    try:
+        result = sp.sympify(expression)
+        simplified = sp.simplify(result)
+        numeric_result = float(simplified) if simplified.is_number else simplified
+        
+        response = f"**Expression:** `{expression}`\n**Result:** `{numeric_result}`"
+        await update.message.reply_text(response, parse_mode='Markdown')
+    except Exception as e:
+        await update.message.reply_text(f"❌ Error calculating expression: {str(e)}")
+
+async def cite_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Format citations in different academic styles."""
+    if not context.args:
+        await update.message.reply_text("Please provide citation text. Example: `/cite Smith, J. (2023). Research Methods. Journal of Science.`")
+        return
+    
+    # Check if last argument is a citation style
+    citation_styles = ['apa', 'mla', 'chicago']
+    style = 'apa'  # default
+    citation_text = ' '.join(context.args)
+    
+    if context.args and context.args[-1].lower() in citation_styles:
+        style = context.args[-1].lower()
+        citation_text = ' '.join(context.args[:-1])
+    
+    formatted_citation = format_citation(citation_text, style)
+    await update.message.reply_text(f"**{formatted_citation}**", parse_mode='Markdown')
+
+async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Handle uploaded documents (PDF, DOCX)."""
+    document = update.message.document
+    file_name = document.file_name.lower()
+    
+    if not (file_name.endswith('.pdf') or file_name.endswith('.docx')):
+        await update.message.reply_text("❌ Please upload a PDF or DOCX file for analysis.")
+        return
+    
+    # Send processing message
+    status_message = await update.message.reply_text("🔄 Processing document...")
+    
+    try:
+        # Download file
+        file = await context.bot.get_file(document.file_id)
+        
+        with tempfile.NamedTemporaryFile(suffix=f".{file_name.split('.')[-1]}", delete=False) as tmp_file:
+            await file.download_to_drive(tmp_file.name)
+            
+            # Extract text based on file type
+            if file_name.endswith('.pdf'):
+                extracted_text = extract_text_from_pdf(tmp_file.name)
+            else:
+                extracted_text = extract_text_from_docx(tmp_file.name)
+            
+            # Clean up temp file
+            os.unlink(tmp_file.name)
+        
+        if extracted_text and not extracted_text.startswith("Error"):
+            # Truncate if too long
+            if len(extracted_text) > 3000:
+                extracted_text = extracted_text[:3000] + "... [truncated]"
+            
+            # Send to Gemini for analysis
+            model = genai.GenerativeModel("gemini-1.5-flash")
+            analysis_prompt = f"""Analyze this academic document and provide:
+1. A brief summary (2-3 sentences)
+2. Key topics and concepts
+3. Main findings or arguments
+4. Suggestions for further research or questions to explore
+
+Document text:
+{extracted_text}"""
+            
+            response = model.generate_content(analysis_prompt)
+            
+            await status_message.edit_text(f"📄 **Document Analysis:**\n\n{response.text}")
+        else:
+            await status_message.edit_text(f"❌ Error extracting text from document: {extracted_text}")
+            
+    except Exception as e:
+        await status_message.edit_text(f"❌ Error processing document: {str(e)}")
+
+async def chat(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """
+    Handles user messages, sends them to Gemini, and replies with the response.
+    Splits long responses into multiple messages.
+    """
+    user_input = update.message.text
+
+    # Get or initialize the chat history
+    chat_history = context.user_data.get('chat_history', [])
 
     try:
-        model = get_model(context)
+        # Use a more suitable model with academic system prompt
+        model_name = "gemini-1.5-flash"
+        gemini_model = genai.GenerativeModel(
+            model_name=model_name,
+            system_instruction=ACADEMIC_SYSTEM_PROMPT
+        )
+        
+        # Start a chat with the conversation history
+        chat_session = gemini_model.start_chat(history=chat_history)
+        
+        # Send the user's message to the chat session
+        gemini_response = chat_session.send_message(user_input)
+        answer = gemini_response.text.strip()
+        
+        # Update the chat history with the new turn
+        chat_history.append({'role': 'user', 'parts': [user_input]})
+        chat_history.append({'role': 'model', 'parts': [answer]})
+        
+        # Store the updated chat history
+        context.user_data['chat_history'] = chat_history
 
-        def _call_llm():
-            chat_session = model.start_chat(history=chat_history)
-            resp = chat_session.send_message(prompt)
-            return resp.text.strip() if hasattr(resp, "text") and resp.text else ""
-
-        answer = await asyncio.to_thread(_call_llm)
-
-        # Update history
-        chat_history.append({"role": "user", "parts": [prompt]})
-        chat_history.append({"role": "model", "parts": [answer]})
-        context.user_data["chat_history"] = truncate_history(chat_history)
-
-        if not answer:
-            await update.message.reply_text("پاسخی دریافت نشد. لطفاً دوباره تلاش کنید.")
-            return
-
-        for chunk in chunk_text(answer):
+        # Split the long answer into multiple messages if needed
+        response_chunks = split_message(answer)
+        
+        for chunk in response_chunks:
             await update.message.reply_text(chunk)
 
+    except genai.types.StopCandidateException:
+        # This error occurs when the model's response is inappropriate or blocked.
+        await update.message.reply_text(
+            "[Gemini Error] The response was blocked due to safety reasons. "
+            "Please try rephrasing your prompt."
+        )
+    except genai.types.BlockedPromptException:
+        await update.message.reply_text(
+            "[Gemini Error] Your prompt was blocked due to safety reasons. "
+            "Please try a different prompt."
+        )
+    except genai.types.ClientError as e:
+        # Catch specific API errors from Gemini
+        error_message = str(e)
+        if "404" in error_message and ("model" in error_message or "not found" in error_message):
+            await update.message.reply_text(
+                "[Gemini Error] Model not found. Please check your API access and model name. "
+                "Try updating the model name or check your Google AI Studio for available models."
+            )
+        else:
+            await update.message.reply_text(f"[Gemini Error] A client error occurred: {error_message}")
     except Exception as e:
-        logger.exception("Error in send_to_gemini")
-        await update.message.reply_text("مشکلی در ارتباط با موتور هوش مصنوعی رخ داد. لطفاً بعداً دوباره تلاش کنید.")
+        # Catch any other unexpected errors
+        await update.message.reply_text(f"[An unexpected error occurred] {str(e)}")
 
+    return CHAT
 
-async def clear_history(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    context.user_data.clear()
-    await update.message.reply_text("✅ تاریخچه مکالمه پاک شد.")
-
-
-async def cancel(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
-    if update.callback_query:
-        await update.callback_query.edit_message_text("عملیات لغو شد.")
-    else:
-        await update.message.reply_text("عملیات لغو شد.")
+async def cancel(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Ends the conversation."""
+    await update.message.reply_text("Goodbye! To start a new chat, use /start.")
+    # Clear chat history when the conversation ends
+    if 'chat_history' in context.user_data:
+        del context.user_data['chat_history']
     return ConversationHandler.END
 
+# --- Main Application ---
 
-# ---------------------------
-# Entrypoint
-# ---------------------------
-
-def main() -> None:
-    persistence = PicklePersistence(filepath="bot_persistence.pkl")
-    app = ApplicationBuilder().token(TELEGRAM_BOT_TOKEN).persistence(persistence).build()
-
-    general_handler = MessageHandler(filters.TEXT & ~filters.COMMAND, handle_simple_prompt)
-
+if __name__ == "__main__":
+    app = ApplicationBuilder().token(TELEGRAM_BOT_TOKEN).build()
+    
+    # Add command handlers
+    app.add_handler(CommandHandler("help", help_command))
+    app.add_handler(CommandHandler("solve", solve_command))
+    app.add_handler(CommandHandler("plot", plot_command))
+    app.add_handler(CommandHandler("calculate", calculate_command))
+    app.add_handler(CommandHandler("cite", cite_command))
+    
+    # Add document handler
+    app.add_handler(MessageHandler(filters.Document.ALL, handle_document))
+    
+    # ConversationHandler to manage the state of the chat
     conv_handler = ConversationHandler(
         entry_points=[CommandHandler("start", start)],
         states={
-            SELECTING_ACTION: [CallbackQueryHandler(button_handler)],
-            AWAITING_SEARCH_TOPIC: [MessageHandler(filters.TEXT & ~filters.COMMAND, handle_live_search)],
-            AWAITING_FILE: [MessageHandler(filters.Document.ALL, handle_file)],
-            AWAITING_REWRITE_TEXT: [MessageHandler(filters.TEXT & ~filters.COMMAND, handle_simple_prompt)],
+            CHAT: [
+                MessageHandler(filters.TEXT & ~filters.COMMAND, chat),
+                MessageHandler(filters.Document.ALL, handle_document)
+            ],
         },
-        fallbacks=[CommandHandler("cancel", cancel), CommandHandler("start", start)],
-        persistent=True,
-        name="main_conversation_handler",
+        fallbacks=[CommandHandler("cancel", cancel)],
+        allow_reentry=True,
     )
-
+    
     app.add_handler(conv_handler)
-    app.add_handler(CommandHandler("clear", clear_history))
-    app.add_handler(CommandHandler("help", help_cmd))
-    app.add_handler(general_handler)
-
-    print("Bot is running as a Specialist Academic Assistant...")
+    
+    print("🎓 University Scientific Assistant Bot is running...")
+    print("Features: Math solving, plotting, citations, document analysis, and academic chat")
     app.run_polling()
-
-
-if __name__ == "__main__":
-    main()
